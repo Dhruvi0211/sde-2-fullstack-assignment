@@ -13,7 +13,10 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   }
   const token = header.slice('Bearer '.length);
   try {
-    const payload = jwt.verify(token, env.jwtSecret) as { sub: number };
+    const payload = jwt.verify(token, env.jwtSecret) as jwt.JwtPayload;
+    if (!payload || (typeof payload.sub !== 'string' && typeof payload.sub !== 'number')) {
+      throw new Error('invalid_token');
+    }
     req.userId = Number(payload.sub);
     return next();
   } catch {

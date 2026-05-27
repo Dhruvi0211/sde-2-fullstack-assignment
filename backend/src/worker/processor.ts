@@ -48,6 +48,22 @@ export async function processSendJob(job: Job<SendJob>): Promise<void> {
     console.warn(`[worker] scheduled_email ${scheduledEmailId} not found`);
     return;
   }
+
+  if (row.sequence_status === 'paused') {
+    if (row.status !== 'pending') {
+      await pool.execute(
+        "UPDATE scheduled_emails SET status='pending' WHERE id = ?",
+        [row.id],
+      );
+    }
+    await pool.execute(
+      'INSERT INTO send_logs (scheduled_email_id, mailbox_id, status, message) VALUES (?, ?, ?, ?)',
+      [row.id, row.mailbox_id, 'paused', 'Sequence paused before send'],
+    );
+    await job.moveToDelayed(Date.now() + 60_000);
+    return;
+  }
+
   if (row.status !== 'pending') {
     return;
   }
@@ -78,7 +94,8 @@ export async function processSendJob(job: Job<SendJob>): Promise<void> {
       'INSERT INTO send_logs (scheduled_email_id, mailbox_id, status, message) VALUES (?, ?, ?, ?)',
       [row.id, row.mailbox_id, 'rate_limited', `limit hit: ${check.reason}`],
     );
-    throw new Error(`rate_limited:${check.reason}`);
+    await job.moveToDelayed(Date.now() + 60_000);
+    return;
   }
 
   await pool.execute(

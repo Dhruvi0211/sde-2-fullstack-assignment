@@ -12,6 +12,7 @@ export const pool = mysql.createPool({
   enableKeepAlive: true,
   dateStrings: false,
   timezone: 'Z',
+  multipleStatements: true,
 });
 
 export type Db = mysql.Pool;

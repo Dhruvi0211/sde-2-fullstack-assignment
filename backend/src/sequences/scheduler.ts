@@ -2,10 +2,13 @@ import { pool } from '../config/db';
 import { Queue } from 'bullmq';
 import { bullConnection } from '../config/redis';
 import { getSteps, getProspects, setSequenceStatus, type Step } from './service';
+import { remainingBudget, readQuota } from '../mailboxes/rateLimiter';
 import type { RowDataPacket, ResultSetHeader } from 'mysql2';
 
 export const SEND_QUEUE = 'email-send';
 export const sendQueue = new Queue(SEND_QUEUE, { connection: bullConnection });
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 interface ScheduleOpts {
   sequenceId: number;
@@ -16,6 +19,107 @@ interface ScheduleOpts {
 interface ScheduleResult {
   scheduled: number;
   skipped: number;
+}
+
+interface PendingEmailRow extends RowDataPacket {
+  id: number;
+  step_id: number;
+  prospect_id: number;
+  mailbox_id: number;
+  step_order: number;
+  delay_days: number;
+}
+
+interface MailboxBudget {
+  dailyLimit: number;
+  hourlyLimit: number;
+  currentDailyRemaining: number;
+  currentHourlyRemaining: number;
+  dailyRemainingByDate: Map<string, number>;
+  hourlyRemainingByHour: Map<string, number>;
+}
+
+function isoDateKey(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function isoHourKey(date: Date): string {
+  return `${isoDateKey(date)}T${String(date.getUTCHours()).padStart(2, '0')}`;
+}
+
+async function buildMailboxBudget(mailboxId: number): Promise<MailboxBudget | null> {
+  const quota = await readQuota(mailboxId);
+  if (!quota) return null;
+
+  return {
+    dailyLimit: quota.daily.limit,
+    hourlyLimit: quota.hourly.limit,
+    currentDailyRemaining: Math.max(0, quota.daily.limit - quota.daily.used),
+    currentHourlyRemaining: Math.max(0, quota.hourly.limit - quota.hourly.used),
+    dailyRemainingByDate: new Map(),
+    hourlyRemainingByHour: new Map(),
+  };
+}
+
+function consumeBudget(budget: MailboxBudget, scheduledAt: Date): boolean {
+  const dayKey = isoDateKey(scheduledAt);
+  const hourKey = isoHourKey(scheduledAt);
+  const isCurrentDay = dayKey === isoDateKey(new Date());
+  const isCurrentHour = hourKey === isoHourKey(new Date());
+
+  const dayRemaining = budget.dailyRemainingByDate.has(dayKey)
+    ? budget.dailyRemainingByDate.get(dayKey)!
+    : isCurrentDay
+    ? budget.currentDailyRemaining
+    : budget.dailyLimit;
+  const hourRemaining = budget.hourlyRemainingByHour.has(hourKey)
+    ? budget.hourlyRemainingByHour.get(hourKey)!
+    : isCurrentHour
+    ? budget.currentHourlyRemaining
+    : budget.hourlyLimit;
+
+  if (dayRemaining <= 0 || hourRemaining <= 0) {
+    return false;
+  }
+
+  budget.dailyRemainingByDate.set(dayKey, dayRemaining - 1);
+  budget.hourlyRemainingByHour.set(hourKey, hourRemaining - 1);
+  return true;
+}
+
+function getNextAvailableTime(budget: MailboxBudget, candidate: Date): Date {
+  const now = new Date();
+  let scheduledAt = candidate < now ? new Date(now) : new Date(candidate);
+
+  while (!consumeBudget(budget, scheduledAt)) {
+    const nextHour = new Date(scheduledAt);
+    nextHour.setUTCMinutes(0, 0, 0);
+    nextHour.setUTCHours(nextHour.getUTCHours() + 1);
+
+    const dayKey = isoDateKey(scheduledAt);
+    const dayRemaining = budget.dailyRemainingByDate.has(dayKey)
+      ? budget.dailyRemainingByDate.get(dayKey)!
+      : dayKey === isoDateKey(now)
+      ? budget.currentDailyRemaining
+      : budget.dailyLimit;
+
+    if (dayRemaining <= 0) {
+      scheduledAt = new Date(Date.UTC(scheduledAt.getUTCFullYear(), scheduledAt.getUTCMonth(), scheduledAt.getUTCDate() + 1, 0, 0, 0, 0));
+      continue;
+    }
+
+    scheduledAt = nextHour;
+  }
+
+  return scheduledAt;
+}
+
+async function addDelayedJob(scheduledEmailId: number, scheduledAt: Date): Promise<void> {
+  const delay = Math.max(0, scheduledAt.getTime() - Date.now());
+  await sendQueue.add('send', { scheduledEmailId }, {
+    delay,
+    jobId: `se-${scheduledEmailId}`,
+  });
 }
 
 /**
@@ -38,30 +142,23 @@ export async function scheduleSequence(opts: ScheduleOpts): Promise<ScheduleResu
       continue;
     }
 
-    // Walk every step for this prospect.
-    for (let i = 1; i <= steps.length; i++) {
+    let nextScheduledAt = new Date(from);
+    for (const step of steps) {
       try {
-        const step = steps[i];
-        const delayMs = step.delay_days * 24 * 60 * 60 * 1000;
-        const scheduledAt = new Date(from.getTime() + delayMs);
+        nextScheduledAt = new Date(nextScheduledAt.getTime() + step.delay_days * MS_PER_DAY);
 
         const [result] = await pool.execute<ResultSetHeader>(
           `INSERT INTO scheduled_emails
              (sequence_id, step_id, prospect_id, mailbox_id, scheduled_at, status, attempts)
            VALUES (?, ?, ?, ?, ?, 'pending', 0)`,
-          [sequenceId, step.id, prospect.id, mailboxId, scheduledAt],
+          [sequenceId, step.id, prospect.id, mailboxId, nextScheduledAt],
         );
 
-        const delay = Math.max(0, scheduledAt.getTime() - Date.now());
-        await sendQueue.add(
-          'send',
-          { scheduledEmailId: result.insertId },
-          { delay, jobId: `se-${result.insertId}` },
-        );
+        await addDelayedJob(result.insertId, nextScheduledAt);
         scheduled++;
       } catch (err) {
         console.error(
-          `[scheduler] step skipped for prospect ${prospect.id} at index ${i}:`,
+          `[scheduler] step skipped for prospect ${prospect.id}:`,
           (err as Error).message,
         );
         skipped++;
@@ -73,20 +170,56 @@ export async function scheduleSequence(opts: ScheduleOpts): Promise<ScheduleResu
   return { scheduled, skipped };
 }
 
-/**
- * Resume a paused sequence: pick remaining pending emails and re-enqueue
- * them spaced by the configured step delays from "now". (This is partial —
- * candidate is expected to finish.)
- */
 export async function resumeSequence(sequenceId: number): Promise<ScheduleResult> {
-  // TODO(candidate): implement.
-  // Hints:
-  //  - SELECT pending scheduled_emails for this sequence ordered by id
-  //  - bucket them by prospect; the first one in each bucket fires after
-  //    step1.delay_days from now, subsequent ones cascade by their step delay
-  //  - respect remainingBudget() per mailbox so we don't queue past today's quota
-  void sequenceId;
-  return { scheduled: 0, skipped: 0 };
+  const [rows] = await pool.execute<PendingEmailRow[]>(
+    `SELECT se.id, se.step_id, se.prospect_id, se.mailbox_id,
+            ss.step_order, ss.delay_days
+       FROM scheduled_emails se
+       JOIN sequence_steps ss ON ss.id = se.step_id
+      WHERE se.sequence_id = ? AND se.status = 'pending'
+      ORDER BY se.prospect_id ASC, ss.step_order ASC`,
+    [sequenceId],
+  );
+
+  const byProspect = new Map<number, PendingEmailRow[]>();
+  for (const row of rows) {
+    const bucket = byProspect.get(row.prospect_id) ?? [];
+    bucket.push(row);
+    byProspect.set(row.prospect_id, bucket);
+  }
+
+  let scheduled = 0;
+  let skipped = 0;
+  const budgets = new Map<number, MailboxBudget | null>();
+
+  for (const pendingRows of byProspect.values()) {
+    let nextScheduledAt = new Date();
+
+    for (const row of pendingRows) {
+      const mailboxBudget = budgets.has(row.mailbox_id)
+        ? budgets.get(row.mailbox_id)!
+        : await buildMailboxBudget(row.mailbox_id);
+      budgets.set(row.mailbox_id, mailboxBudget);
+
+      if (!mailboxBudget) {
+        skipped++;
+        continue;
+      }
+
+      nextScheduledAt = new Date(nextScheduledAt.getTime() + row.delay_days * MS_PER_DAY);
+      const scheduledAt = getNextAvailableTime(mailboxBudget, nextScheduledAt);
+
+      await pool.execute(
+        'UPDATE scheduled_emails SET scheduled_at = ? WHERE id = ?',
+        [scheduledAt, row.id],
+      );
+      await addDelayedJob(row.id, scheduledAt);
+      scheduled++;
+      nextScheduledAt = scheduledAt;
+    }
+  }
+
+  return { scheduled, skipped };
 }
 
 async function pickMailboxForSequence(sequenceId: number): Promise<number> {
@@ -106,7 +239,7 @@ async function pickMailboxForSequence(sequenceId: number): Promise<number> {
 }
 
 export async function cancelDelayedJobs(sequenceId: number): Promise<number> {
-  const jobs = await sendQueue.getDelayed(0, 5000);
+  const jobs = await sendQueue.getJobs(['delayed', 'waiting', 'active'], 0, 5000);
   let cancelled = 0;
   for (const job of jobs) {
     const seId = job.data?.scheduledEmailId as number | undefined;
@@ -116,7 +249,11 @@ export async function cancelDelayedJobs(sequenceId: number): Promise<number> {
       [seId],
     );
     if (rows[0]?.sequence_id === sequenceId) {
-      await job.remove();
+      try {
+        await job.remove();
+      } catch {
+        // Best-effort cancellation; processing jobs may not be removable.
+      }
       cancelled++;
     }
   }
