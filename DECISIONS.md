@@ -1,0 +1,15 @@
+- Pause/resume trade-offs:
+  - I chose a conservative pause model where the worker checks sequence status before sending and requeues paused jobs with a short delay, instead of aggressively removing active jobs. This avoids losing in-flight work and lets paused sequences be resumed cleanly.
+  - Resume schedules pending emails from "now" using each step's `delay_days` and respects a mailbox budget model that prevents over-scheduling beyond remaining daily/hourly capacity.
+  - I did not implement a cross-user mailbox selection strategy; the backend still picks the first mailbox for a sequence, which is consistent with existing behavior.
+- Quota UI trade-offs:
+  - The repo currently lacks the frontend workspace, so I could not implement `frontend/src/pages/MailboxQuota.tsx`.
+  - If the UI existed, I would refresh quota data every 10-30 seconds while the page is visible, because quota updates only when sends happen and the page is most useful during active campaign monitoring.
+  - I would treat stale quota data as acceptable for a short window, but refresh on focus and on relevant user actions.
+- What I'd change with another day:
+  - Add end-to-end API tests for pause/resume and canceled delayed queue entries.
+  - Add `frontend` source or stub the UI if the workspace is actually missing from this repository.
+  - Build stronger integration tests around `scheduled_emails`, `send_logs`, and rate-limit behavior.
+- Not fixed consciously:
+  - I did not add a backend route to list users or authenticate via session cookies; the existing JWT auth is sufficient for the current API surface.
+  - I did not change the sequence mailbox selection strategy because that behavior was outside the explicit task and could affect existing scheduling semantics.
